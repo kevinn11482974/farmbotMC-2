@@ -122,7 +122,7 @@ public class FarmBotMod implements ClientModInitializer {
     private static int cryoHomeDelay = 0;
     private static volatile boolean cryoBreakMsgReceived = false;
     private static volatile boolean cryoTopFloorReceived = false;
-    private static final int CRYO_NOBREAK_TIMEOUT = 140; // 7s * 20 ticks
+    private static final int CRYO_NOBREAK_TIMEOUT = 40; // 2s * 20 ticks
     private static final Pattern CRYO_BREAK_PATTERN =
         Pattern.compile("broke \\d+ blocks", Pattern.CASE_INSENSITIVE);
 
