@@ -14,7 +14,6 @@ import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.block.Blocks;
-import net.minecraft.block.CropBlock;
 import net.minecraft.block.NetherWartBlock;
 import net.minecraft.item.ShovelItem;
 import net.minecraft.text.Text;
@@ -23,8 +22,6 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
-import net.minecraft.block.BlockState;
-import net.minecraft.registry.tag.BlockTags;
 import org.lwjgl.glfw.GLFW;
 
 import java.net.URI;
@@ -42,7 +39,7 @@ import java.util.regex.Pattern;
 public class FarmBotMod implements ClientModInitializer {
 
     // ── Mode ──────────────────────────────────────────────────────────────────
-    public enum BotMode { NONE, FARM, SNOW, HAWKJIGARFARMMEGAFASTVIPPRO, MINE }
+    public enum BotMode { NONE, FARM, SNOW, HAWKJIGARFARMMEGAFASTVIPPRO, CRYO_FARM }
     public static BotMode currentMode = BotMode.NONE;
     public static boolean botActive = false;
     public static boolean showGui = true;
@@ -65,9 +62,8 @@ public class FarmBotMod implements ClientModInitializer {
     public static int hawkRange = 4;    // cube ±N in each axis (4 = 9x9x9)
     public static int hawkBreakCap = 20; // max attackBlock calls per tick
 
-    // ── Farm nuker settings ───────────────────────────────────────────────────
-    public static int farmRange = 4;    // cube ±N in each axis
-    public static int farmBreakCap = 20; // max attackBlock calls per tick
+    // ── Cryo settings ─────────────────────────────────────────────────────────
+    public static String cryoHomeCommand = "home farmwats";
 
     // ── Global /fix all timer (all modes, every 5 min) ────────────────────────
     private static int fixAllTimer = 6000;
@@ -115,12 +111,20 @@ public class FarmBotMod implements ClientModInitializer {
     private static boolean hawkFlyCheckPending = false;
     private static int hawkFlyCheckRetryTimer = 0;
 
-    // ── Mine state ────────────────────────────────────────────────────────────
-    public enum MineState { MINING, BREAKING_ORE }
-    private static MineState mineState = MineState.MINING;
-    private static int mineOreBroken = 0;
-    private static double mineStartY = 0;
-    private static final java.util.ArrayDeque<BlockPos> mineOreQueue = new java.util.ArrayDeque<>();
+    // ── Cryo state ────────────────────────────────────────────────────────────
+    public enum CryoState { BREAKING, JUMPING }
+    private static CryoState cryoState = CryoState.BREAKING;
+    private static int cryoBreaksDone = 0;
+    private static int cryoNoBreakTimer = 0;
+    private static int cryoJumpTicks = 0;
+    private static int cryoClickTimer = 0;
+    private static int cryoCurrentClickEvery = 1;
+    private static int cryoHomeDelay = 0;
+    private static volatile boolean cryoBreakMsgReceived = false;
+    private static volatile boolean cryoTopFloorReceived = false;
+    private static final int CRYO_NOBREAK_TIMEOUT = 140; // 7s * 20 ticks
+    private static final Pattern CRYO_BREAK_PATTERN =
+        Pattern.compile("broke \\d+ blocks", Pattern.CASE_INSENSITIVE);
 
     // ── Activity solver state ─────────────────────────────────────────────────
     private static boolean activitySolverActive = false;
@@ -192,6 +196,15 @@ public class FarmBotMod implements ClientModInitializer {
                         onBalanceAfterReceived();
                     }
                 } catch (Exception ignored) {}
+            }
+            // Cryo farm — detect elevator break + top floor messages
+            if (currentMode == BotMode.CRYO_FARM && botActive) {
+                if (CRYO_BREAK_PATTERN.matcher(raw).find()) {
+                    cryoBreakMsgReceived = true;
+                }
+                if (raw.toLowerCase().contains("top floor of this elevator")) {
+                    cryoTopFloorReceived = true;
+                }
             }
             // Activity check auto-solver — detect server instructions
             if (activitySolverActive && activityCurrentCmd.isEmpty() && activityWaitTicks == 0) {
@@ -337,7 +350,7 @@ public class FarmBotMod implements ClientModInitializer {
         if      (currentMode == BotMode.FARM) tickFarm(client);
         else if (currentMode == BotMode.SNOW) tickSnow(client);
         else if (currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO) tickHawk(client);
-        else if (currentMode == BotMode.MINE) tickMine(client);
+        else if (currentMode == BotMode.CRYO_FARM) tickCryo(client);
     }
 
     // ── Farm tick ─────────────────────────────────────────────────────────────
@@ -403,6 +416,7 @@ public class FarmBotMod implements ClientModInitializer {
         lastX = cx; lastZ = cz; lastY = cy;
     }
 
+    // Old simple farm: break only the block at the crosshair, no area scan.
     private void farmClick(MinecraftClient client) {
         clickTickTimer++;
         if (clickTickTimer >= currentClickEvery) {
@@ -416,27 +430,6 @@ public class FarmBotMod implements ClientModInitializer {
                     ((BlockHitResult) client.crosshairTarget).getSide());
                 client.player.swingHand(Hand.MAIN_HAND);
                 clickCount++;
-            }
-        }
-
-        // Crop nuker — full cube ±farmRange, break up to farmBreakCap per tick
-        if (client.world == null) return;
-        int r = farmRange;
-        int breaks = 0;
-        BlockPos base = client.player.getBlockPos();
-        outer:
-        for (int dx = -r; dx <= r; dx++) {
-            for (int dy = -r; dy <= r; dy++) {
-                for (int dz = -r; dz <= r; dz++) {
-                    if (breaks >= farmBreakCap) break outer;
-                    BlockPos pos = base.add(dx, dy, dz);
-                    var bs = client.world.getBlockState(pos);
-                    if (bs.getBlock() instanceof CropBlock cb && cb.isMature(bs)) {
-                        client.interactionManager.attackBlock(pos, Direction.UP);
-                        clickCount++;
-                        breaks++;
-                    }
-                }
             }
         }
     }
@@ -619,86 +612,72 @@ public class FarmBotMod implements ClientModInitializer {
         client.player.getInventory().selectedSlot = (hawkBumpCount / 2) % 2;
     }
 
-    // ── Mine tick ─────────────────────────────────────────────────────────────
-    private void tickMine(MinecraftClient client) {
+    // ── Cryo tick ─────────────────────────────────────────────────────────────
+    // Elevator farm: break block at crosshair -> on "broke X blocks" (or 7s
+    // timeout) jump -> repeat. On "top floor" message, run /home and restart.
+    private void tickCryo(MinecraftClient client) {
         if (client.world == null) return;
-        var player = client.player;
-        BlockPos pPos = player.getBlockPos();
 
-        // Count nearby air to pick scan radius
-        int airCount = 0;
-        for (int dx = -3; dx <= 3; dx++)
-            for (int dy = -3; dy <= 3; dy++)
-                for (int dz = -3; dz <= 3; dz++)
-                    if (client.world.getBlockState(pPos.add(dx, dy, dz)).isAir()) airCount++;
-        int scanRadius = airCount < 20 ? 2 : 4;
-
-        // Y-drop recovery
-        if (player.getY() < mineStartY - 3) {
-            player.networkHandler.sendCommand("fly");
-            pressKey(GLFW.GLFW_KEY_SPACE, true);
+        // Waiting out a teleport after going home
+        if (cryoHomeDelay > 0) {
+            cryoHomeDelay--;
+            stopAllMovement();
+            pressKey(GLFW.GLFW_KEY_SPACE, false);
             return;
         }
-        pressKey(GLFW.GLFW_KEY_SPACE, false);
 
-        switch (mineState) {
-            case MINING -> {
-                mineOreQueue.clear();
-                for (int dx = -scanRadius; dx <= scanRadius; dx++)
-                    for (int dy = -scanRadius; dy <= scanRadius; dy++)
-                        for (int dz = -scanRadius; dz <= scanRadius; dz++) {
-                            BlockPos p = pPos.add(dx, dy, dz);
-                            var bs = client.world.getBlockState(p);
-                            if (isOre(bs) && isExposed(client, p)) mineOreQueue.add(p);
-                        }
-                if (!mineOreQueue.isEmpty()) {
-                    player.getInventory().selectedSlot = 1;
-                    mineState = MineState.BREAKING_ORE;
-                } else {
-                    player.getInventory().selectedSlot = 0;
-                    pressKey(GLFW.GLFW_KEY_W, true);
+        // Reached the top floor -> go home and reset
+        if (cryoTopFloorReceived) {
+            cryoTopFloorReceived = false;
+            cryoBreakMsgReceived = false;
+            pressKey(GLFW.GLFW_KEY_SPACE, false);
+            client.player.networkHandler.sendCommand(cryoHomeCommand);
+            cryoHomeDelay = 80; // ~4s for teleport
+            cryoState = CryoState.BREAKING;
+            cryoNoBreakTimer = 0;
+            return;
+        }
+
+        switch (cryoState) {
+            case BREAKING -> {
+                // Break the block at the crosshair
+                cryoClickTimer++;
+                if (cryoClickTimer >= cryoCurrentClickEvery) {
+                    cryoClickTimer = 0;
+                    float speed = clickSpeedMin + random.nextFloat() * (clickSpeedMax - clickSpeedMin);
+                    cryoCurrentClickEvery = Math.max(1, (int)(speed / 0.05f));
                     if (client.crosshairTarget != null &&
                             client.crosshairTarget.getType() == HitResult.Type.BLOCK) {
                         BlockHitResult bhr = (BlockHitResult) client.crosshairTarget;
                         client.interactionManager.attackBlock(bhr.getBlockPos(), bhr.getSide());
-                        player.swingHand(Hand.MAIN_HAND);
+                        client.player.swingHand(Hand.MAIN_HAND);
                         clickCount++;
                     }
                 }
+
+                cryoNoBreakTimer++;
+
+                // Got a break message OR no break for 7s -> jump (skip the level)
+                if (cryoBreakMsgReceived || cryoNoBreakTimer >= CRYO_NOBREAK_TIMEOUT) {
+                    cryoBreakMsgReceived = false;
+                    cryoBreaksDone++;
+                    cryoNoBreakTimer = 0;
+                    cryoState = CryoState.JUMPING;
+                    cryoJumpTicks = JUMP_HOLD;
+                    pressKey(GLFW.GLFW_KEY_SPACE, true);
+                }
             }
-            case BREAKING_ORE -> {
-                pressKey(GLFW.GLFW_KEY_W, false);
-                if (mineOreQueue.isEmpty()) {
-                    player.getInventory().selectedSlot = 0;
-                    mineState = MineState.MINING;
-                    return;
-                }
-                BlockPos orePos = mineOreQueue.poll();
-                if (isOre(client.world.getBlockState(orePos))) {
-                    client.interactionManager.attackBlock(orePos, Direction.UP);
-                    player.swingHand(Hand.MAIN_HAND);
-                    mineOreBroken++;
-                    clickCount++;
-                }
-                if (mineOreQueue.isEmpty()) {
-                    player.getInventory().selectedSlot = 0;
-                    mineState = MineState.MINING;
+            case JUMPING -> {
+                if (cryoJumpTicks > 0) {
+                    pressKey(GLFW.GLFW_KEY_SPACE, true);
+                    cryoJumpTicks--;
+                } else {
+                    pressKey(GLFW.GLFW_KEY_SPACE, false);
+                    cryoState = CryoState.BREAKING;
+                    cryoNoBreakTimer = 0;
                 }
             }
         }
-    }
-
-    private boolean isOre(BlockState bs) {
-        return bs.isIn(BlockTags.COAL_ORES) || bs.isIn(BlockTags.IRON_ORES) ||
-               bs.isIn(BlockTags.GOLD_ORES) || bs.isIn(BlockTags.DIAMOND_ORES) ||
-               bs.isIn(BlockTags.REDSTONE_ORES) || bs.isIn(BlockTags.LAPIS_ORES) ||
-               bs.isIn(BlockTags.COPPER_ORES) || bs.isIn(BlockTags.EMERALD_ORES);
-    }
-
-    private boolean isExposed(MinecraftClient client, BlockPos pos) {
-        for (Direction d : Direction.values())
-            if (client.world.getBlockState(pos.offset(d)).isAir()) return true;
-        return false;
     }
 
     // ── Activity solver ───────────────────────────────────────────────────────
@@ -786,8 +765,8 @@ public class FarmBotMod implements ClientModInitializer {
             botActive = false;
             return;
         }
-        // Make sure flight is off before starting any mode except Mine
-        if (currentMode != BotMode.MINE && client.player.getAbilities().flying) {
+        // Make sure flight is off before starting any mode
+        if (client.player.getAbilities().flying) {
             client.player.networkHandler.sendCommand("fly");
         }
 
@@ -820,18 +799,22 @@ public class FarmBotMod implements ClientModInitializer {
             hawkBumpCount = 0;
             hawkLastX = client.player.getX(); hawkLastZ = client.player.getZ();
             hawkFlyCheckTimer = 36000; hawkFlyCheckPending = false; hawkFlyCheckRetryTimer = 0;
-        } else if (currentMode == BotMode.MINE) {
-            mineState = MineState.MINING;
-            mineOreBroken = 0;
-            mineStartY = client.player.getY();
-            mineOreQueue.clear();
-            client.player.getInventory().selectedSlot = 0;
+        } else if (currentMode == BotMode.CRYO_FARM) {
+            cryoState = CryoState.BREAKING;
+            cryoBreaksDone = 0;
+            cryoNoBreakTimer = 0;
+            cryoJumpTicks = 0;
+            cryoClickTimer = 0;
+            cryoCurrentClickEvery = 1;
+            cryoHomeDelay = 0;
+            cryoBreakMsgReceived = false;
+            cryoTopFloorReceived = false;
         }
 
         String emoji = currentMode == BotMode.FARM ? "🌾"
                      : currentMode == BotMode.SNOW ? "❄️"
                      : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "⚡"
-                     : currentMode == BotMode.MINE ? "⛏" : "🌱";
+                     : currentMode == BotMode.CRYO_FARM ? "🧊" : "🌱";
         client.player.sendMessage(
             Text.literal("§a[BotMaster] " + emoji + " " + currentMode.name() +
                 " started! §7H§f=stop §7J§f=menu"), true);
@@ -843,8 +826,8 @@ public class FarmBotMod implements ClientModInitializer {
                 ? "❄️ Rows: **" + snowRows + "** | Width: **" + snowRowWidth + "**"
                 : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO
                 ? "⚡ Nether wart 9x9x9 harvest"
-                : currentMode == BotMode.MINE
-                ? "⛏ Ore mining r=4 scan"
+                : currentMode == BotMode.CRYO_FARM
+                ? "🧊 Elevator farm | Home: **/" + cryoHomeCommand + "**"
                 : "";
             sendWebhook(
                 emoji + " **BotMaster Started — " + currentMode.name() + "**\n" +
@@ -878,13 +861,16 @@ public class FarmBotMod implements ClientModInitializer {
         if (notifySessionEnd && !webhookUrl.isEmpty()) {
             String emoji = currentMode == BotMode.FARM ? "🌾"
                          : currentMode == BotMode.SNOW ? "❄️"
-                         : currentMode == BotMode.MINE ? "⛏" : "🌱";
+                         : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "⚡"
+                         : currentMode == BotMode.CRYO_FARM ? "🧊" : "🌱";
             String extra = currentMode == BotMode.FARM
                 ? "🌾 Rows: **" + rowCount + "** | Clicks: **" + clickCount + "**\n"
                 : currentMode == BotMode.SNOW
                 ? "❄️ Cycles: **" + snowCycleCount + "** | Blocks: **" + snowBlocksBroken + "**\n"
                 : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO
                 ? "⚡ Blocks: **" + hawkBlocksBroken + "**\n"
+                : currentMode == BotMode.CRYO_FARM
+                ? "🧊 Breaks: **" + cryoBreaksDone + "**\n"
                 : "";
             sendWebhook(
                 emoji + " **Session Complete — " + currentMode.name() + "**\n" +
@@ -907,11 +893,11 @@ public class FarmBotMod implements ClientModInitializer {
         boolean isFarm = currentMode == BotMode.FARM;
         boolean isSnow = currentMode == BotMode.SNOW;
         boolean isHawk = currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO;
-        boolean isMine = currentMode == BotMode.MINE;
+        boolean isCryo = currentMode == BotMode.CRYO_FARM;
         int x = 10, y = 10, w = 260;
-        int h = !botActive ? 52 : isSnow ? 160 : isHawk ? 150 : isMine ? 160 : 190;
-        int accent = isFarm ? 0xFF00ff88 : isSnow ? 0xFF00ccff : isHawk ? 0xFFffaa00 : isMine ? 0xFF888888 : 0xFF6666dd;
-        int border = isFarm ? 0xFF00ff44 : isSnow ? 0xFF0088aa : isHawk ? 0xFFaa6600 : isMine ? 0xFF555555 : 0xFF444488;
+        int h = !botActive ? 52 : isSnow ? 160 : isHawk ? 150 : isCryo ? 150 : 190;
+        int accent = isFarm ? 0xFF00ff88 : isSnow ? 0xFF00ccff : isHawk ? 0xFFffaa00 : isCryo ? 0xFFaaeeff : 0xFF6666dd;
+        int border = isFarm ? 0xFF00ff44 : isSnow ? 0xFF0088aa : isHawk ? 0xFFaa6600 : isCryo ? 0xFF66aacc : 0xFF444488;
 
         ctx.fill(x, y, x+w, y+h, 0xFF0a0a1a);
         ctx.fill(x, y, x+w, y+2, accent);
@@ -920,7 +906,7 @@ public class FarmBotMod implements ClientModInitializer {
         // Title bar
         String modeTag = currentMode == BotMode.NONE ? "§7No job" :
                          isFarm ? "§a🌾 Farm" : isSnow ? "§b❄ Snow" :
-                         isHawk ? "§6⚡ HAWK" : isMine ? "§7⛏ Mine" : "§7Unknown";
+                         isHawk ? "§6⚡ HAWK" : isCryo ? "§b🧊 Cryo" : "§7Unknown";
         ctx.drawText(client.textRenderer,
             Text.literal("§fBotMaster §8| " + modeTag + " §8| §eJ§f=menu §eH§f=toggle §eG§f=hud"),
             x+6, y+6, 0xFFFFFF, false);
@@ -1031,20 +1017,20 @@ public class FarmBotMod implements ClientModInitializer {
                 Text.literal("§7Checks: §e" + activityCheckCount +
                     "  §7Webhook: " + (webhookUrl.isEmpty() ? "§cNot set" : "§aSet ✔")),
                 x+6, y+88, 0xFFFFFF, false);
-        } else if (isMine) {
+        } else if (isCryo) {
             long secs = Math.max(1, elapsed);
-            long bpm = (mineOreBroken * 60L) / secs;
-            String pickaxe = mineState == MineState.MINING ? "Zenith (slot 1)" : "Ghost (slot 2)";
+            long bpm = (cryoBreaksDone * 60L) / secs;
             ctx.drawText(client.textRenderer,
-                Text.literal("§7State: §f" + mineState.name()),
+                Text.literal("§7State: §f" + cryoState.name()),
                 x+6, y+41, 0xFFFFFF, false);
             ctx.drawText(client.textRenderer,
-                Text.literal("§7Ores: §f" + mineOreBroken + " broken  §7(§e" + bpm + "/min§7)"),
+                Text.literal("§7Breaks: §f" + cryoBreaksDone + "  §7(§b" + bpm + "/min§7)"),
                 x+6, y+51, 0xFFFFFF, false);
             ctx.drawText(client.textRenderer,
-                Text.literal("§7Pick: §f" + pickaxe),
+                Text.literal("§7No-break: §f" + cryoNoBreakTimer + "§7/§f" + CRYO_NOBREAK_TIMEOUT +
+                    (cryoHomeDelay > 0 ? "  §b(homing...)" : "")),
                 x+6, y+61, 0xFFFFFF, false);
-            ctx.fill(x+4, y+73, x+w-4, y+74, 0xFF333333);
+            ctx.fill(x+4, y+73, x+w-4, y+74, 0xFF224466);
             ctx.drawText(client.textRenderer,
                 Text.literal(String.format("§7X:§f%.0f §7Z:§f%.0f §7Y:§f%.0f",
                     client.player.getX(), client.player.getZ(), client.player.getY())),
@@ -1062,7 +1048,7 @@ public class FarmBotMod implements ClientModInitializer {
         private int view = 0;
         private TextFieldWidget clickMinF, clickMaxF, sessionF, webhookF, usernameF;
         private TextFieldWidget snowRowsF, snowRowWidthF;
-        private TextFieldWidget hawkRangeF, hawkCapF, farmRangeF, farmCapF;
+        private TextFieldWidget hawkRangeF, hawkCapF, cryoHomeF;
 
         public MainScreen(Screen parent) {
             super(Text.literal("BotMaster"));
@@ -1095,7 +1081,7 @@ public class FarmBotMod implements ClientModInitializer {
                 if (hit(mx, my, px+8,       py+52, 155, 60)) { currentMode = BotMode.FARM; clearAndInit(); return true; }
                 if (hit(mx, my, px+pw-163,  py+52, 155, 60)) { currentMode = BotMode.SNOW; clearAndInit(); return true; }
                 if (hit(mx, my, px+8,       py+120, pw-16, 44)) { currentMode = BotMode.HAWKJIGARFARMMEGAFASTVIPPRO; clearAndInit(); return true; }
-                if (hit(mx, my, px+8,       py+172, pw-16, 44)) { currentMode = BotMode.MINE; clearAndInit(); return true; }
+                if (hit(mx, my, px+8,       py+172, pw-16, 44)) { currentMode = BotMode.CRYO_FARM; clearAndInit(); return true; }
             }
             return super.mouseClicked(mx, my, btn);
         }
@@ -1153,11 +1139,12 @@ public class FarmBotMod implements ClientModInitializer {
             fy += 36;
 
             // Hawk range + cap
-            hawkRangeF = addField(px+10,      fy+12, 60, String.valueOf(hawkRange));
-            hawkCapF   = addField(px+80,       fy+12, 60, String.valueOf(hawkBreakCap));
-            // Farm range + cap
-            farmRangeF = addField(px+pw-160,   fy+12, 60, String.valueOf(farmRange));
-            farmCapF   = addField(px+pw-90,    fy+12, 60, String.valueOf(farmBreakCap));
+            hawkRangeF = addField(px+10, fy+12, 60, String.valueOf(hawkRange));
+            hawkCapF   = addField(px+80, fy+12, 60, String.valueOf(hawkBreakCap));
+            fy += 36;
+
+            // Cryo home command
+            cryoHomeF = addField(px+10, fy+12, pw-20, cryoHomeCommand);
             fy += 36;
 
             // Username
@@ -1198,8 +1185,11 @@ public class FarmBotMod implements ClientModInitializer {
             try { snowRowWidth = Math.max(1, Integer.parseInt(snowRowWidthF.getText())); } catch (Exception ignored) {}
             try { hawkRange    = Math.max(1, Math.min(6,   Integer.parseInt(hawkRangeF.getText()))); } catch (Exception ignored) {}
             try { hawkBreakCap = Math.max(1, Math.min(100, Integer.parseInt(hawkCapF.getText())));   } catch (Exception ignored) {}
-            try { farmRange    = Math.max(1, Math.min(6,   Integer.parseInt(farmRangeF.getText()))); } catch (Exception ignored) {}
-            try { farmBreakCap = Math.max(1, Math.min(100, Integer.parseInt(farmCapF.getText())));   } catch (Exception ignored) {}
+            if (cryoHomeF != null) {
+                String cmd = cryoHomeF.getText().trim();
+                if (cmd.startsWith("/")) cmd = cmd.substring(1);
+                if (!cmd.isEmpty()) cryoHomeCommand = cmd;
+            }
             if (usernameF != null) minecraftUsername = usernameF.getText().trim();
             if (webhookF != null) webhookUrl = webhookF.getText().trim();
         }
@@ -1212,7 +1202,7 @@ public class FarmBotMod implements ClientModInitializer {
             int accent = currentMode==BotMode.FARM ? 0xFF00ff88 :
                          currentMode==BotMode.SNOW ? 0xFF00ccff :
                          currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? 0xFFffaa00 :
-                         currentMode==BotMode.MINE ? 0xFF888888 : 0xFF5566ff;
+                         currentMode==BotMode.CRYO_FARM ? 0xFFaaeeff : 0xFF5566ff;
 
             // Full-screen overlay + panel
             ctx.fillGradient(0, 0, this.width, this.height, 0xC0101010, 0xD0000000);
@@ -1254,7 +1244,7 @@ public class FarmBotMod implements ClientModInitializer {
         private void renderJobView(DrawContext ctx, int px, int py, int pw, int cx, int mx, int my) {
             // Job cards
             drawCard(ctx, px+8, py+52, 155, 60,
-                "§aFarming", "§8harvest crops + 5-block scan",
+                "§aFarming", "§8break block at crosshair",
                 currentMode==BotMode.FARM, hit(mx,my,px+8,py+52,155,60), 0xFF00ff88);
             drawCard(ctx, px+pw-163, py+52, 155, 60,
                 "§bSnowing", "§8break snow + /fix all",
@@ -1263,8 +1253,8 @@ public class FarmBotMod implements ClientModInitializer {
                 "§6⚡ HawkMode", "§8nether wart radius-3 sphere harvest",
                 currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO, hit(mx,my,px+8,py+120,pw-16,44), 0xFFffaa00);
             drawCard(ctx, px+8, py+172, pw-16, 44,
-                "§7⛏ Mining", "§8ore scan r=4 + slot switch",
-                currentMode==BotMode.MINE, hit(mx,my,px+8,py+172,pw-16,44), 0xFF888888);
+                "§b🧊 Cryo Farm", "§8elevator break + jump + auto /home",
+                currentMode==BotMode.CRYO_FARM, hit(mx,my,px+8,py+172,pw-16,44), 0xFFaaeeff);
 
             // Divider
             ctx.fill(px+8, py+224, px+pw-8, py+225, 0xFF1e1e30);
@@ -1273,7 +1263,7 @@ public class FarmBotMod implements ClientModInitializer {
             String modeStr = currentMode==BotMode.NONE ? "§8none" :
                              currentMode==BotMode.FARM ? "§aFarming" :
                              currentMode==BotMode.SNOW ? "§bSnowing" :
-                             currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "§6HawkMode" : "§7Mining";
+                             currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "§6HawkMode" : "§bCryo Farm";
             ctx.drawText(textRenderer, Text.literal("§7Mode  §8» §f" + modeStr.substring(2)),
                 px+12, py+229, 0xFFFFFF, false);
             ctx.drawText(textRenderer, Text.literal(
@@ -1298,7 +1288,8 @@ public class FarmBotMod implements ClientModInitializer {
             ctx.drawText(textRenderer, Text.literal("§7Snow row width"), px+pw-160, fy, 0x0088aa, false);
             fy += 36;
             ctx.drawText(textRenderer, Text.literal("§7Hawk range  cap/tick"), px+10, fy, 0xffaa00, false);
-            ctx.drawText(textRenderer, Text.literal("§7Farm range  cap/tick"), px+pw-160, fy, 0x00ff88, false);
+            fy += 36;
+            ctx.drawText(textRenderer, Text.literal("§7Cryo home command §8(no slash)"), px+10, fy, 0xaaeeff, false);
             fy += 36;
             ctx.drawText(textRenderer, Text.literal("§7Minecraft username"), px+10, fy, 0xAAAAAA, false);
             fy += 36;
@@ -1321,7 +1312,8 @@ public class FarmBotMod implements ClientModInitializer {
                 Text.literal("§7$" + formatMoney(perMin) + "/min"), px+18, y+30, 0x44aa44);
             ctx.drawTextWithShadow(textRenderer,
                 Text.literal("§7❄ Snow: §f" + snowBlocksBroken +
-                    "  §7⚡ Hawk: §f" + hawkBlocksBroken),
+                    "  §7⚡ Hawk: §f" + hawkBlocksBroken +
+                    "  §7🧊 Cryo: §f" + cryoBreaksDone),
                 px+18, y+42, 0xFFFFFF);
             ctx.drawTextWithShadow(textRenderer,
                 Text.literal("§7Before: §f$" + formatMoney(balanceBefore) +
