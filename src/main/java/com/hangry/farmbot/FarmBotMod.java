@@ -14,8 +14,10 @@ import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.BlockState;
 import net.minecraft.block.NetherWartBlock;
 import net.minecraft.item.ShovelItem;
+import net.minecraft.state.property.Properties;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
@@ -59,8 +61,9 @@ public class FarmBotMod implements ClientModInitializer {
     public static int snowRowWidth = 4;
 
     // ── Hawk settings ─────────────────────────────────────────────────────────
-    public static int hawkRange = 4;    // cube ±N in each axis (4 = 9x9x9)
-    public static int hawkBreakCap = 20; // max attackBlock calls per tick
+    public static int hawkRange = 4;                 // cube ±N in each axis (4 = 9x9x9)
+    public static int hawkBreakCap = 20;             // max attackBlock calls per tick
+    public static int hawkNoCropTimeoutTicks = 100;  // stop bot after this many empty ticks (5s @20tps)
 
     // ── Cryo settings ─────────────────────────────────────────────────────────
     public static String cryoHomeCommand = "home farmwats";
@@ -106,10 +109,13 @@ public class FarmBotMod implements ClientModInitializer {
     private static int hawkBlocksBroken = 0;
     private static double hawkLastX = 0;
     private static double hawkLastZ = 0;
-    private static int hawkBumpCount = 0; // increments each wall bounce; slot pattern [0,0,1] repeating
+    private static int hawkBumpCount = 0; // increments each wall bounce; slot pattern [0,0,1,1] repeating
     private static int hawkFlyCheckTimer = 36000;     // 30 min (ticks) between fly checks
     private static boolean hawkFlyCheckPending = false;
     private static int hawkFlyCheckRetryTimer = 0;
+    private static int hawkNoCropTicks = 0;           // consecutive empty scan ticks
+    // Reused across ticks to avoid per-tick BlockPos allocations in the scan loop
+    private static final BlockPos.Mutable HAWK_SCAN = new BlockPos.Mutable();
 
     // ── Cryo state ────────────────────────────────────────────────────────────
     public enum CryoState { BREAKING, JUMPING }
@@ -251,6 +257,16 @@ public class FarmBotMod implements ClientModInitializer {
         pressKey(GLFW.GLFW_KEY_D, false);
         pressKey(GLFW.GLFW_KEY_W, false);
         pressKey(GLFW.GLFW_KEY_S, false);
+    }
+
+    // ── Crop maturity check — all standard age-based crops ────────────────────
+    private static boolean isMatureCrop(BlockState bs) {
+        var block = bs.getBlock();
+        if (block == Blocks.NETHER_WART) return bs.get(NetherWartBlock.AGE) == 3;
+        if (block == Blocks.BEETROOTS)   return bs.get(Properties.AGE_3) == 3;
+        if (block == Blocks.WHEAT || block == Blocks.CARROTS || block == Blocks.POTATOES)
+            return bs.get(Properties.AGE_7) == 7;
+        return false;
     }
 
     // ── Main tick ─────────────────────────────────────────────────────────────
@@ -556,26 +572,42 @@ public class FarmBotMod implements ClientModInitializer {
             hawkFlyCheckRetryTimer = 60; // resend every 3s until "disabled" message confirms
         }
 
-        // Scan cube ±hawkRange, break up to hawkBreakCap mature warts per tick
+        // Scan cube ±hawkRange, break up to hawkBreakCap mature crops per tick.
+        // Mutable BlockPos avoids ~hundreds of allocations per tick at high range.
         BlockPos origin = client.player.getBlockPos();
+        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
         int r = hawkRange;
         int breaks = 0;
+        var world = client.world;
+        var im = client.interactionManager;
         outer:
         for (int dx = -r; dx <= r; dx++) {
             for (int dy = -r; dy <= r; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     if (breaks >= hawkBreakCap) break outer;
-                    BlockPos checkPos = origin.add(dx, dy, dz);
-                    var bs = client.world.getBlockState(checkPos);
-                    if (bs.getBlock() == Blocks.NETHER_WART &&
-                            bs.get(NetherWartBlock.AGE) == 3) {
-                        client.interactionManager.attackBlock(checkPos, Direction.UP);
+                    HAWK_SCAN.set(ox + dx, oy + dy, oz + dz);
+                    if (isMatureCrop(world.getBlockState(HAWK_SCAN))) {
+                        im.attackBlock(HAWK_SCAN.toImmutable(), Direction.UP);
                         hawkBlocksBroken++;
                         clickCount++;
                         breaks++;
                     }
                 }
             }
+        }
+
+        // No crops harvested this tick — count up; stop the bot once sustained
+        if (breaks == 0) {
+            hawkNoCropTicks++;
+            if (hawkNoCropTicks >= hawkNoCropTimeoutTicks) {
+                client.player.sendMessage(
+                    Text.literal("§c[BotMaster] §eNo crops nearby — stopping HawkMode."), true);
+                botActive = false;
+                stopBot(client);
+                return;
+            }
+        } else {
+            hawkNoCropTicks = 0;
         }
 
         // Hold one direction — detect wall by total XZ movement, then flip
@@ -613,8 +645,8 @@ public class FarmBotMod implements ClientModInitializer {
     }
 
     // ── Cryo tick ─────────────────────────────────────────────────────────────
-    // Elevator farm: break block at crosshair -> on "broke X blocks" (or 7s
-    // timeout) jump -> repeat. On "top floor" message, run /home and restart.
+    // Elevator farm: break block at crosshair -> on "broke X blocks" (or timeout)
+    // jump -> repeat. On "top floor" message, run /home and restart.
     private void tickCryo(MinecraftClient client) {
         if (client.world == null) return;
 
@@ -657,7 +689,7 @@ public class FarmBotMod implements ClientModInitializer {
 
                 cryoNoBreakTimer++;
 
-                // Got a break message OR no break for 7s -> jump (skip the level)
+                // Got a break message OR no break for timeout -> jump (skip the level)
                 if (cryoBreakMsgReceived || cryoNoBreakTimer >= CRYO_NOBREAK_TIMEOUT) {
                     cryoBreakMsgReceived = false;
                     cryoBreaksDone++;
@@ -797,6 +829,7 @@ public class FarmBotMod implements ClientModInitializer {
             hawkBlocksBroken = 0; hawkGoingRight = true;
             hawkStuckTicks = 0; hawkFlipGrace = 0;
             hawkBumpCount = 0;
+            hawkNoCropTicks = 0;
             hawkLastX = client.player.getX(); hawkLastZ = client.player.getZ();
             hawkFlyCheckTimer = 36000; hawkFlyCheckPending = false; hawkFlyCheckRetryTimer = 0;
         } else if (currentMode == BotMode.CRYO_FARM) {
@@ -825,7 +858,7 @@ public class FarmBotMod implements ClientModInitializer {
                 : currentMode == BotMode.SNOW
                 ? "❄️ Rows: **" + snowRows + "** | Width: **" + snowRowWidth + "**"
                 : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO
-                ? "⚡ Nether wart 9x9x9 harvest"
+                ? "⚡ All-crop " + (hawkRange*2+1) + "³ harvest"
                 : currentMode == BotMode.CRYO_FARM
                 ? "🧊 Elevator farm | Home: **/" + cryoHomeCommand + "**"
                 : "";
@@ -1000,7 +1033,8 @@ public class FarmBotMod implements ClientModInitializer {
                 Text.literal("§7Blocks: §f" + hawkBlocksBroken + " broken"),
                 x+6, y+41, 0xFFFFFF, false);
             ctx.drawText(client.textRenderer,
-                Text.literal("§7Blocks/min: §6" + bpm),
+                Text.literal("§7Blocks/min: §6" + bpm +
+                    (hawkNoCropTicks > 0 ? "  §c(idle " + hawkNoCropTicks + "/" + hawkNoCropTimeoutTicks + ")" : "")),
                 x+6, y+51, 0xFFFFFF, false);
             int hawkSlotNow = (hawkBumpCount / 2) % 2;
             String bounceTag = "§8(" + (hawkBumpCount % 2 + 1) + "/2)";
@@ -1048,7 +1082,7 @@ public class FarmBotMod implements ClientModInitializer {
         private int view = 0;
         private TextFieldWidget clickMinF, clickMaxF, sessionF, webhookF, usernameF;
         private TextFieldWidget snowRowsF, snowRowWidthF;
-        private TextFieldWidget hawkRangeF, hawkCapF, cryoHomeF;
+        private TextFieldWidget hawkRangeF, hawkCapF, hawkNoCropF, cryoHomeF;
 
         public MainScreen(Screen parent) {
             super(Text.literal("BotMaster"));
@@ -1138,9 +1172,10 @@ public class FarmBotMod implements ClientModInitializer {
             snowRowWidthF = addField(px+pw-160, fy+12, 150, String.valueOf(snowRowWidth));
             fy += 36;
 
-            // Hawk range + cap
-            hawkRangeF = addField(px+10, fy+12, 60, String.valueOf(hawkRange));
-            hawkCapF   = addField(px+80, fy+12, 60, String.valueOf(hawkBreakCap));
+            // Hawk range + cap + no-crop stop
+            hawkRangeF  = addField(px+10, fy+12, 50, String.valueOf(hawkRange));
+            hawkCapF    = addField(px+70, fy+12, 50, String.valueOf(hawkBreakCap));
+            hawkNoCropF = addField(px+130, fy+12, 70, String.valueOf(hawkNoCropTimeoutTicks));
             fy += 36;
 
             // Cryo home command
@@ -1185,6 +1220,7 @@ public class FarmBotMod implements ClientModInitializer {
             try { snowRowWidth = Math.max(1, Integer.parseInt(snowRowWidthF.getText())); } catch (Exception ignored) {}
             try { hawkRange    = Math.max(1, Math.min(6,   Integer.parseInt(hawkRangeF.getText()))); } catch (Exception ignored) {}
             try { hawkBreakCap = Math.max(1, Math.min(100, Integer.parseInt(hawkCapF.getText())));   } catch (Exception ignored) {}
+            try { hawkNoCropTimeoutTicks = Math.max(20, Integer.parseInt(hawkNoCropF.getText())); } catch (Exception ignored) {}
             if (cryoHomeF != null) {
                 String cmd = cryoHomeF.getText().trim();
                 if (cmd.startsWith("/")) cmd = cmd.substring(1);
@@ -1250,7 +1286,7 @@ public class FarmBotMod implements ClientModInitializer {
                 "§bSnowing", "§8break snow + /fix all",
                 currentMode==BotMode.SNOW, hit(mx,my,px+pw-163,py+52,155,60), 0xFF00ccff);
             drawCard(ctx, px+8, py+120, pw-16, 44,
-                "§6⚡ HawkMode", "§8nether wart radius-3 sphere harvest",
+                "§6⚡ HawkMode", "§8all-crop cube harvest + auto-stop",
                 currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO, hit(mx,my,px+8,py+120,pw-16,44), 0xFFffaa00);
             drawCard(ctx, px+8, py+172, pw-16, 44,
                 "§b🧊 Cryo Farm", "§8elevator break + jump + auto /home",
@@ -1287,7 +1323,7 @@ public class FarmBotMod implements ClientModInitializer {
             ctx.drawText(textRenderer, Text.literal("§7Snow rows"), px+10, fy, 0x0088aa, false);
             ctx.drawText(textRenderer, Text.literal("§7Snow row width"), px+pw-160, fy, 0x0088aa, false);
             fy += 36;
-            ctx.drawText(textRenderer, Text.literal("§7Hawk range  cap/tick"), px+10, fy, 0xffaa00, false);
+            ctx.drawText(textRenderer, Text.literal("§7Hawk: range / cap / no-crop stop §8(ticks)"), px+10, fy, 0xffaa00, false);
             fy += 36;
             ctx.drawText(textRenderer, Text.literal("§7Cryo home command §8(no slash)"), px+10, fy, 0xaaeeff, false);
             fy += 36;
