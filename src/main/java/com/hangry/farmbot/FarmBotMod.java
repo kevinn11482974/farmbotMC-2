@@ -41,7 +41,7 @@ import java.util.regex.Pattern;
 public class FarmBotMod implements ClientModInitializer {
 
     // ── Mode ──────────────────────────────────────────────────────────────────
-    public enum BotMode { NONE, FARM, SNOW, HAWKJIGARFARMMEGAFASTVIPPRO, CRYO_FARM }
+    public enum BotMode { NONE, FARM, SNOW, HAWKJIGARFARMMEGAFASTVIPPRO, PURE_PERFORMANCE, CRYO_FARM }
     public static BotMode currentMode = BotMode.NONE;
     public static boolean botActive = false;
     public static boolean showGui = true;
@@ -366,6 +366,7 @@ public class FarmBotMod implements ClientModInitializer {
         if      (currentMode == BotMode.FARM) tickFarm(client);
         else if (currentMode == BotMode.SNOW) tickSnow(client);
         else if (currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO) tickHawk(client);
+        else if (currentMode == BotMode.PURE_PERFORMANCE) tickPure(client);
         else if (currentMode == BotMode.CRYO_FARM) tickCryo(client);
     }
 
@@ -644,6 +645,91 @@ public class FarmBotMod implements ClientModInitializer {
         client.player.getInventory().selectedSlot = (hawkBumpCount / 2) % 2;
     }
 
+    // ── Pure Performance tick ─────────────────────────────────────────────────
+    // Identical to HawkMode (same scan/break/move/auto-stop, same hawk config),
+    // but never touches the hotbar slot — keeps whatever you have selected.
+    private void tickPure(MinecraftClient client) {
+        if (client.world == null) return;
+
+        // Fly check every 30 min
+        if (!hawkFlyCheckPending && --hawkFlyCheckTimer <= 0) {
+            hawkFlyCheckPending = true;
+            hawkFlyCheckRetryTimer = 0;
+        }
+        if (hawkFlyCheckPending && --hawkFlyCheckRetryTimer <= 0) {
+            client.player.networkHandler.sendCommand("fly");
+            hawkFlyCheckRetryTimer = 60;
+        }
+
+        // Scan cube ±hawkRange, break up to hawkBreakCap mature crops per tick
+        BlockPos origin = client.player.getBlockPos();
+        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+        int r = hawkRange;
+        int breaks = 0;
+        var world = client.world;
+        var im = client.interactionManager;
+        outer:
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (breaks >= hawkBreakCap) break outer;
+                    HAWK_SCAN.set(ox + dx, oy + dy, oz + dz);
+                    if (isMatureCrop(world.getBlockState(HAWK_SCAN))) {
+                        im.attackBlock(HAWK_SCAN.toImmutable(), Direction.UP);
+                        hawkBlocksBroken++;
+                        clickCount++;
+                        breaks++;
+                    }
+                }
+            }
+        }
+
+        // No crops harvested this tick — count up; stop the bot once sustained
+        if (breaks == 0) {
+            hawkNoCropTicks++;
+            if (hawkNoCropTicks >= hawkNoCropTimeoutTicks) {
+                client.player.sendMessage(
+                    Text.literal("§c[BotMaster] §eNo crops nearby — stopping Pure Performance."), true);
+                botActive = false;
+                stopBot(client);
+                return;
+            }
+        } else {
+            hawkNoCropTicks = 0;
+        }
+
+        // Hold one direction — detect wall by total XZ movement, then flip
+        double cx = client.player.getX();
+        double cz = client.player.getZ();
+        double moved = Math.hypot(cx - hawkLastX, cz - hawkLastZ);
+
+        if (hawkFlipGrace > 0) {
+            hawkFlipGrace--;
+            hawkStuckTicks = 0;
+        } else {
+            if (moved < 0.01) hawkStuckTicks++;
+            else hawkStuckTicks = 0;
+
+            if (hawkStuckTicks >= STUCK_THRESHOLD) {
+                hawkGoingRight = !hawkGoingRight;
+                hawkBumpCount++;
+                hawkStuckTicks = 0;
+                hawkFlipGrace = 20;
+            }
+        }
+
+        if (hawkGoingRight) {
+            pressKey(GLFW.GLFW_KEY_A, false);
+            pressKey(GLFW.GLFW_KEY_D, true);
+        } else {
+            pressKey(GLFW.GLFW_KEY_D, false);
+            pressKey(GLFW.GLFW_KEY_A, true);
+        }
+        hawkLastX = cx;
+        hawkLastZ = cz;
+        // No slot swap — that's the whole point of Pure Performance.
+    }
+
     // ── Cryo tick ─────────────────────────────────────────────────────────────
     // Elevator farm: break block at crosshair -> on "broke X blocks" (or timeout)
     // jump -> repeat. On "top floor" message, run /home and restart.
@@ -825,7 +911,8 @@ public class FarmBotMod implements ClientModInitializer {
             snowSteppingForward = false; snowStuckTicks = 0;
             snowTeleportDelay = 0; snowClickTimer = 0; snowCurrentClickEvery = 1;
             snowLastX = client.player.getX(); snowLastZ = client.player.getZ();
-        } else if (currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO) {
+        } else if (currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ||
+                   currentMode == BotMode.PURE_PERFORMANCE) {
             hawkBlocksBroken = 0; hawkGoingRight = true;
             hawkStuckTicks = 0; hawkFlipGrace = 0;
             hawkBumpCount = 0;
@@ -847,6 +934,7 @@ public class FarmBotMod implements ClientModInitializer {
         String emoji = currentMode == BotMode.FARM ? "🌾"
                      : currentMode == BotMode.SNOW ? "❄️"
                      : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "⚡"
+                     : currentMode == BotMode.PURE_PERFORMANCE ? "🚀"
                      : currentMode == BotMode.CRYO_FARM ? "🧊" : "🌱";
         client.player.sendMessage(
             Text.literal("§a[BotMaster] " + emoji + " " + currentMode.name() +
@@ -859,6 +947,8 @@ public class FarmBotMod implements ClientModInitializer {
                 ? "❄️ Rows: **" + snowRows + "** | Width: **" + snowRowWidth + "**"
                 : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO
                 ? "⚡ All-crop " + (hawkRange*2+1) + "³ harvest"
+                : currentMode == BotMode.PURE_PERFORMANCE
+                ? "🚀 All-crop " + (hawkRange*2+1) + "³ harvest (no swap)"
                 : currentMode == BotMode.CRYO_FARM
                 ? "🧊 Elevator farm | Home: **/" + cryoHomeCommand + "**"
                 : "";
@@ -895,6 +985,7 @@ public class FarmBotMod implements ClientModInitializer {
             String emoji = currentMode == BotMode.FARM ? "🌾"
                          : currentMode == BotMode.SNOW ? "❄️"
                          : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "⚡"
+                         : currentMode == BotMode.PURE_PERFORMANCE ? "🚀"
                          : currentMode == BotMode.CRYO_FARM ? "🧊" : "🌱";
             String extra = currentMode == BotMode.FARM
                 ? "🌾 Rows: **" + rowCount + "** | Clicks: **" + clickCount + "**\n"
@@ -902,6 +993,8 @@ public class FarmBotMod implements ClientModInitializer {
                 ? "❄️ Cycles: **" + snowCycleCount + "** | Blocks: **" + snowBlocksBroken + "**\n"
                 : currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO
                 ? "⚡ Blocks: **" + hawkBlocksBroken + "**\n"
+                : currentMode == BotMode.PURE_PERFORMANCE
+                ? "🚀 Blocks: **" + hawkBlocksBroken + "**\n"
                 : currentMode == BotMode.CRYO_FARM
                 ? "🧊 Breaks: **" + cryoBreaksDone + "**\n"
                 : "";
@@ -926,11 +1019,12 @@ public class FarmBotMod implements ClientModInitializer {
         boolean isFarm = currentMode == BotMode.FARM;
         boolean isSnow = currentMode == BotMode.SNOW;
         boolean isHawk = currentMode == BotMode.HAWKJIGARFARMMEGAFASTVIPPRO;
+        boolean isPure = currentMode == BotMode.PURE_PERFORMANCE;
         boolean isCryo = currentMode == BotMode.CRYO_FARM;
         int x = 10, y = 10, w = 260;
-        int h = !botActive ? 52 : isSnow ? 160 : isHawk ? 150 : isCryo ? 150 : 190;
-        int accent = isFarm ? 0xFF00ff88 : isSnow ? 0xFF00ccff : isHawk ? 0xFFffaa00 : isCryo ? 0xFFaaeeff : 0xFF6666dd;
-        int border = isFarm ? 0xFF00ff44 : isSnow ? 0xFF0088aa : isHawk ? 0xFFaa6600 : isCryo ? 0xFF66aacc : 0xFF444488;
+        int h = !botActive ? 52 : isSnow ? 160 : (isHawk || isPure) ? 150 : isCryo ? 150 : 190;
+        int accent = isFarm ? 0xFF00ff88 : isSnow ? 0xFF00ccff : isHawk ? 0xFFffaa00 : isPure ? 0xFFff3377 : isCryo ? 0xFFaaeeff : 0xFF6666dd;
+        int border = isFarm ? 0xFF00ff44 : isSnow ? 0xFF0088aa : isHawk ? 0xFFaa6600 : isPure ? 0xFFaa2255 : isCryo ? 0xFF66aacc : 0xFF444488;
 
         ctx.fill(x, y, x+w, y+h, 0xFF0a0a1a);
         ctx.fill(x, y, x+w, y+2, accent);
@@ -939,7 +1033,7 @@ public class FarmBotMod implements ClientModInitializer {
         // Title bar
         String modeTag = currentMode == BotMode.NONE ? "§7No job" :
                          isFarm ? "§a🌾 Farm" : isSnow ? "§b❄ Snow" :
-                         isHawk ? "§6⚡ HAWK" : isCryo ? "§b🧊 Cryo" : "§7Unknown";
+                         isHawk ? "§6⚡ HAWK" : isPure ? "§c🚀 PURE" : isCryo ? "§b🧊 Cryo" : "§7Unknown";
         ctx.drawText(client.textRenderer,
             Text.literal("§fBotMaster §8| " + modeTag + " §8| §eJ§f=menu §eH§f=toggle §eG§f=hud"),
             x+6, y+6, 0xFFFFFF, false);
@@ -1026,7 +1120,7 @@ public class FarmBotMod implements ClientModInitializer {
                     x+6, y+109, 0xFFFFFF, false);
             }
 
-        } else if (isHawk) {
+        } else if (isHawk || isPure) {
             long secs = Math.max(1, elapsed);
             long bpm = (hawkBlocksBroken * 60L) / secs;
             ctx.drawText(client.textRenderer,
@@ -1036,12 +1130,19 @@ public class FarmBotMod implements ClientModInitializer {
                 Text.literal("§7Blocks/min: §6" + bpm +
                     (hawkNoCropTicks > 0 ? "  §c(idle " + hawkNoCropTicks + "/" + hawkNoCropTimeoutTicks + ")" : "")),
                 x+6, y+51, 0xFFFFFF, false);
-            int hawkSlotNow = (hawkBumpCount / 2) % 2;
-            String bounceTag = "§8(" + (hawkBumpCount % 2 + 1) + "/2)";
-            ctx.drawText(client.textRenderer,
-                Text.literal("§7Dir: §f" + (hawkGoingRight ? "→R" : "←L") +
-                    "  §7Slot: §f" + (hawkSlotNow == 0 ? "Dex" : "Tiki") + " " + bounceTag),
-                x+6, y+61, 0xFFFFFF, false);
+            if (isPure) {
+                ctx.drawText(client.textRenderer,
+                    Text.literal("§7Dir: §f" + (hawkGoingRight ? "→R" : "←L") +
+                        "  §7Slot: §8no swap"),
+                    x+6, y+61, 0xFFFFFF, false);
+            } else {
+                int hawkSlotNow = (hawkBumpCount / 2) % 2;
+                String bounceTag = "§8(" + (hawkBumpCount % 2 + 1) + "/2)";
+                ctx.drawText(client.textRenderer,
+                    Text.literal("§7Dir: §f" + (hawkGoingRight ? "→R" : "←L") +
+                        "  §7Slot: §f" + (hawkSlotNow == 0 ? "Dex" : "Tiki") + " " + bounceTag),
+                    x+6, y+61, 0xFFFFFF, false);
+            }
             ctx.fill(x+4, y+73, x+w-4, y+74, 0xFF332200);
             ctx.drawText(client.textRenderer,
                 Text.literal(String.format("§7X:§f%.0f §7Z:§f%.0f §7Y:§f%.0f",
@@ -1114,7 +1215,8 @@ public class FarmBotMod implements ClientModInitializer {
             if (view == 0) {
                 if (hit(mx, my, px+8,       py+52, 155, 60)) { currentMode = BotMode.FARM; clearAndInit(); return true; }
                 if (hit(mx, my, px+pw-163,  py+52, 155, 60)) { currentMode = BotMode.SNOW; clearAndInit(); return true; }
-                if (hit(mx, my, px+8,       py+120, pw-16, 44)) { currentMode = BotMode.HAWKJIGARFARMMEGAFASTVIPPRO; clearAndInit(); return true; }
+                if (hit(mx, my, px+8,       py+120, 155, 48)) { currentMode = BotMode.HAWKJIGARFARMMEGAFASTVIPPRO; clearAndInit(); return true; }
+                if (hit(mx, my, px+pw-163,  py+120, 155, 48)) { currentMode = BotMode.PURE_PERFORMANCE; clearAndInit(); return true; }
                 if (hit(mx, my, px+8,       py+172, pw-16, 44)) { currentMode = BotMode.CRYO_FARM; clearAndInit(); return true; }
             }
             return super.mouseClicked(mx, my, btn);
@@ -1238,6 +1340,7 @@ public class FarmBotMod implements ClientModInitializer {
             int accent = currentMode==BotMode.FARM ? 0xFF00ff88 :
                          currentMode==BotMode.SNOW ? 0xFF00ccff :
                          currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? 0xFFffaa00 :
+                         currentMode==BotMode.PURE_PERFORMANCE ? 0xFFff3377 :
                          currentMode==BotMode.CRYO_FARM ? 0xFFaaeeff : 0xFF5566ff;
 
             // Full-screen overlay + panel
@@ -1285,9 +1388,12 @@ public class FarmBotMod implements ClientModInitializer {
             drawCard(ctx, px+pw-163, py+52, 155, 60,
                 "§bSnowing", "§8break snow + /fix all",
                 currentMode==BotMode.SNOW, hit(mx,my,px+pw-163,py+52,155,60), 0xFF00ccff);
-            drawCard(ctx, px+8, py+120, pw-16, 44,
-                "§6⚡ HawkMode", "§8all-crop cube harvest + auto-stop",
-                currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO, hit(mx,my,px+8,py+120,pw-16,44), 0xFFffaa00);
+            drawCard(ctx, px+8, py+120, 155, 48,
+                "§6⚡ HawkMode", "§8all-crop + hoe swap",
+                currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO, hit(mx,my,px+8,py+120,155,48), 0xFFffaa00);
+            drawCard(ctx, px+pw-163, py+120, 155, 48,
+                "§c🚀 Pure Perf", "§8all-crop, no swap",
+                currentMode==BotMode.PURE_PERFORMANCE, hit(mx,my,px+pw-163,py+120,155,48), 0xFFff3377);
             drawCard(ctx, px+8, py+172, pw-16, 44,
                 "§b🧊 Cryo Farm", "§8elevator break + jump + auto /home",
                 currentMode==BotMode.CRYO_FARM, hit(mx,my,px+8,py+172,pw-16,44), 0xFFaaeeff);
@@ -1299,7 +1405,8 @@ public class FarmBotMod implements ClientModInitializer {
             String modeStr = currentMode==BotMode.NONE ? "§8none" :
                              currentMode==BotMode.FARM ? "§aFarming" :
                              currentMode==BotMode.SNOW ? "§bSnowing" :
-                             currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "§6HawkMode" : "§bCryo Farm";
+                             currentMode==BotMode.HAWKJIGARFARMMEGAFASTVIPPRO ? "§6HawkMode" :
+                             currentMode==BotMode.PURE_PERFORMANCE ? "§cPure Perf" : "§bCryo Farm";
             ctx.drawText(textRenderer, Text.literal("§7Mode  §8» §f" + modeStr.substring(2)),
                 px+12, py+229, 0xFFFFFF, false);
             ctx.drawText(textRenderer, Text.literal(
